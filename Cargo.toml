@@ -1,0 +1,24 @@
+[package]
+name = "php-dates"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "PHP date() patterns for Rust: strict createFromFormat-style parsing, a pattern resolution contract and a Day.js export, with no framework dependency"
+authors = ["ReynoTECH"]
+keywords = ["php", "date", "format", "datetime", "dayjs"]
+categories = ["date-and-time"]
+repository = "https://github.com/reynotech/php-dates-rust"
+readme = "README.md"
+
+[lib]
+name = "php_dates"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+
+[lints.rust]
+unsafe_code = "forbid"

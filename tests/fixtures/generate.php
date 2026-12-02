@@ -1,6 +1,6 @@
 <?php
-// Regenerates tests/fixtures/php_oracle.json with the PHP on this machine: `php tests/fixtures/generate.php`.
-// Every expected value is what PHP itself answers; the Rust tests compare against it.
+// Regenerates tests/fixtures/php_oracle.json with the PHP on this machine: `php tests/fixtures/generate.php [output]`.
+// SEED and COUNT choose the random cases. Every expected value is what PHP itself answers; the Rust tests compare against it.
 
 date_default_timezone_set('UTC');
 
@@ -107,6 +107,17 @@ for ($n = 0; $n < (int) (getenv('COUNT') ?: 1500); $n++) {
     $zoneName = $fuzzZones[mt_rand(0, count($fuzzZones) - 1)];
     $moment = new DateTimeImmutable('@' . mt_rand(0, 4102444800), new DateTimeZone('UTC'));
     $moment = $moment->setTimezone(new DateTimeZone($zoneName))->modify('+' . mt_rand(0, 999999) . ' microseconds');
+    // Known difference, not copied: `z` after a time field, with others unset, makes timelib normalize the unset
+    // marker into the date.
+    $z = strrpos($pattern, 'z');
+    if ($z !== false && $pattern[0] !== '!' && preg_match('/[HGhgisuvU]/', substr($pattern, 0, $z))) {
+        continue;
+    }
+    // Known difference, not copied: PHP's day names also take units of time, so `DS` of a Monday the 10th ("Month")
+    // reads back by accident.
+    if (preg_match('/[Dl]/', $pattern) && str_contains($moment->format($pattern), 'Month')) {
+        continue;
+    }
     $cases2[] = [$pattern, $moment->format($pattern)];
 }
 foreach (['UTC', 'Europe/Madrid'] as $default) {
@@ -128,5 +139,5 @@ foreach (['UTC', 'Europe/Madrid'] as $default) {
     }
 }
 
-file_put_contents(__DIR__ . '/php_oracle.json', json_encode(['format' => $format, 'parse' => $parse], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+file_put_contents($argv[1] ?? __DIR__ . '/php_oracle.json', json_encode(['format' => $format, 'parse' => $parse], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
 echo count($format), " format cases, ", count($parse), " parse cases\n";

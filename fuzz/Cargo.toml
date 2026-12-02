@@ -1,0 +1,36 @@
+[package]
+name = "php-dates-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+php-dates = { path = ".." }
+
+[[bin]]
+name = "parse"
+path = "fuzz_targets/parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zone"
+path = "fuzz_targets/zone.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dayjs"
+path = "fuzz_targets/dayjs.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace: nightly and libFuzzer stay out of the crate's.
+[workspace]

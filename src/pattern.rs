@@ -1,6 +1,7 @@
 //! Compiled PHP date patterns: `date()` / `DateTime::format()` and `DateTime::createFromFormat()`.
 
 use crate::{Error, Result};
+use std::{fmt, str::FromStr};
 
 /// One piece of a pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +94,26 @@ pub(crate) enum Token {
     Timestamp,
 }
 
+impl Token {
+    /// A token `createFromFormat()` does not read.
+    pub(crate) const fn only_formats(self) -> bool {
+        matches!(
+            self,
+            Self::IsoWeekday
+                | Self::Weekday
+                | Self::IsoWeek
+                | Self::DaysInMonth
+                | Self::LeapYear
+                | Self::IsoYear
+                | Self::Swatch
+                | Self::Dst
+                | Self::OffsetSeconds
+                | Self::Iso8601
+                | Self::Rfc2822
+        )
+    }
+}
+
 /// A compiled PHP date pattern.
 ///
 /// The same pattern formats ([`format`](Self::format)) and parses ([`parse_at`](Self::parse_at)). The tokens are
@@ -111,9 +132,28 @@ pub(crate) enum Token {
 ///
 /// Names are English. `createFromFormat()` reads `d D j l S z F m M n Y y X x a A g h G H i s v u e T O P p U`, plus
 /// the pattern characters ` # ? * ! | +`; the others only format.
+///
+/// A compiled pattern is `Send + Sync` and does not change, so compile once and share it. [`as_str`](Self::as_str) and
+/// `Display` give back the text it was compiled from, and [`FromStr`] is [`compile`](Self::compile).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhpDatePattern {
     pub(crate) tokens: Vec<Token>,
+    source: Box<str>,
+}
+
+impl fmt::Display for PhpDatePattern {
+    /// The pattern text, not a date.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(&self.source)
+    }
+}
+
+impl FromStr for PhpDatePattern {
+    type Err = Error;
+
+    fn from_str(pattern: &str) -> Result<Self> {
+        Self::compile(pattern)
+    }
 }
 
 impl PhpDatePattern {
@@ -136,8 +176,22 @@ impl PhpDatePattern {
         Self::build(pattern, true)
     }
 
+    /// The text the pattern was compiled from.
+    #[must_use]
+    pub const fn as_str(&self) -> &str {
+        &self.source
+    }
+
+    /// Whether `createFromFormat()` can read this pattern: `false` when it has a token that only formats
+    /// (`N w W o t L B I Z c r`), so that every parse would fail. Use it to reject a pattern for input when it is
+    /// configured rather than on the first value.
+    #[must_use]
+    pub fn is_parseable(&self) -> bool {
+        !self.tokens.iter().any(|token| token.only_formats())
+    }
+
     fn build(pattern: &str, strict: bool) -> Result<Self> {
-        let mut tokens = vec![];
+        let mut tokens = Vec::with_capacity(pattern.len());
         let mut chars = pattern.chars();
         while let Some(character) = chars.next() {
             tokens.push(match character {
@@ -191,6 +245,6 @@ impl PhpDatePattern {
                 other => Token::Literal(other),
             });
         }
-        Ok(Self { tokens })
+        Ok(Self { tokens, source: pattern.into() })
     }
 }

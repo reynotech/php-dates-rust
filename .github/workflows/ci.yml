@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTDOCFLAGS: -D warnings
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      # `Cuba`, `Egypt`, `Zulu`, `US/Eastern`...: the zone tests compare them with PHP.
+      - run: sudo apt-get update && sudo apt-get install -y tzdata-legacy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --locked
+      - run: cargo test --locked --all-features
+      - run: cargo check --locked --no-default-features
+      - run: cargo doc --locked --no-deps --all-features
+      - run: cargo bench --locked --no-run
+      - run: cargo package --locked
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85
+      - run: cargo +1.85 check --locked
+      - run: cargo +1.85 check --locked --all-features
+
+  without-system-tzdata:
+    runs-on: ubuntu-latest
+    container: rust:slim
+    steps:
+      - uses: actions/checkout@v4
+      - run: rm -rf /usr/share/zoneinfo
+      - run: cargo test --locked --features tzdb-bundle
+
+  php:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # `Cuba`, `Egypt`, `Zulu`, `US/Eastern`...: the zone tests compare them with PHP.
+      - run: sudo apt-get update && sudo apt-get install -y tzdata-legacy
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.5"
+      - run: tests/differential.sh 5
+
+  dayjs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --prefix "$RUNNER_TEMP/dayjs" --no-save dayjs@1.11.19
+      - run: cargo test --locked --test dayjs -- --ignored
+        env:
+          DAYJS: ${{ runner.temp }}/dayjs/node_modules/dayjs
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo +nightly install cargo-fuzz --locked
+      - run: |
+          for target in parse zone dayjs; do
+            cargo +nightly fuzz run "$target" -- -max_total_time=60 -max_len=200
+          done
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit

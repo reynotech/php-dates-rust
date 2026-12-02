@@ -4,25 +4,79 @@ use crate::{
     PhpDatePattern, PhpDateTime, Zone,
     names::{DAYS, MONTHS, ordinal_suffix},
     pattern::Token,
-    zone::compact_offset,
+    zone::write_offset,
 };
-use std::fmt::Write as _;
+use std::fmt;
 
 impl PhpDatePattern {
-    /// Format like `DateTime::format()`. A jiff `civil::DateTime` is read as UTC; pass a [`PhpDateTime`], a `ZonedDateTime` or a
-    /// `Timestamp` to format in another zone.
+    /// Format like `DateTime::format()`. A jiff `civil::DateTime` is read as UTC; pass a [`PhpDateTime`], a
+    /// `ZonedDateTime` or a `Timestamp` to format in another zone.
+    ///
+    /// ```
+    /// use php_dates::PhpDatePattern;
+    ///
+    /// let pattern = PhpDatePattern::compile("D, d M Y")?;
+    /// assert_eq!(pattern.format(jiff::civil::date(2026, 2, 10).at(0, 0, 0, 0)), "Tue, 10 Feb 2026");
+    /// # Ok::<(), php_dates::Error>(())
+    /// ```
     #[must_use]
     pub fn format(&self, date: impl Into<PhpDateTime>) -> String {
         let date = date.into();
-        let mut out = String::new();
-        for token in &self.tokens {
-            write_token(&mut out, *token, &date);
-        }
+        // Most tokens print two or four characters.
+        let mut out = String::with_capacity(self.tokens.len() * 4);
+        // Writing to a `String` cannot fail.
+        let _ = self.format_into(&mut out, &date);
         out
+    }
+
+    /// [`format`](Self::format) into a buffer the caller owns, appending to it. Nothing is allocated here.
+    ///
+    /// ```
+    /// use php_dates::{PhpDatePattern, PhpDateTime};
+    ///
+    /// let pattern = PhpDatePattern::compile("Y-m-d")?;
+    /// let date = PhpDateTime::from(jiff::civil::date(2026, 2, 10).at(0, 0, 0, 0));
+    /// let mut out = String::from("day: ");
+    /// pattern.format_into(&mut out, &date)?;
+    /// assert_eq!(out, "day: 2026-02-10");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    /// Only the ones `out` returns.
+    pub fn format_into<W: fmt::Write + ?Sized>(&self, out: &mut W, date: &PhpDateTime) -> fmt::Result {
+        self.tokens.iter().try_for_each(|token| write_token(out, *token, date))
+    }
+
+    /// The formatted date as a [`Display`](fmt::Display) value, for `format!`, `write!` or serde's `collect_str`
+    /// without an intermediate `String`.
+    ///
+    /// ```
+    /// use php_dates::{PhpDatePattern, PhpDateTime};
+    ///
+    /// let pattern = PhpDatePattern::compile("d/m/Y")?;
+    /// let date = PhpDateTime::from(jiff::civil::date(2026, 2, 10).at(0, 0, 0, 0));
+    /// assert_eq!(format!("on {}", pattern.formatted(&date)), "on 10/02/2026");
+    /// # Ok::<(), php_dates::Error>(())
+    /// ```
+    #[must_use]
+    pub fn formatted<'a>(&'a self, date: &'a PhpDateTime) -> impl fmt::Display + 'a {
+        Formatted { pattern: self, date }
     }
 }
 
-fn write_token(out: &mut String, token: Token, date: &PhpDateTime) {
+struct Formatted<'a> {
+    pattern: &'a PhpDatePattern,
+    date: &'a PhpDateTime,
+}
+
+impl fmt::Display for Formatted<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.pattern.format_into(f, self.date)
+    }
+}
+
+fn write_token<W: fmt::Write + ?Sized>(out: &mut W, token: Token, date: &PhpDateTime) -> fmt::Result {
     let local = date.datetime();
     let day = local.date();
     let hour = i32::from(local.hour());
@@ -33,23 +87,20 @@ fn write_token(out: &mut String, token: Token, date: &PhpDateTime) {
     let weekday = i32::from(day.weekday().to_monday_zero_offset());
     let name_of_day = DAYS[usize::try_from(weekday).unwrap_or(0)];
     let name_of_month = MONTHS[usize::try_from(local.month() - 1).unwrap_or(0)];
-    let _ = match token {
-        Token::Literal(c) | Token::Escaped(c) => {
-            out.push(c);
-            Ok(())
-        }
+    match token {
+        Token::Literal(c) | Token::Escaped(c) => out.write_char(c),
         Token::Day2 => write!(out, "{:02}", local.day()),
-        Token::DayShort => write!(out, "{}", &name_of_day[..3]),
+        Token::DayShort => out.write_str(&name_of_day[..3]),
         Token::Day => write!(out, "{}", local.day()),
-        Token::DayName => write!(out, "{name_of_day}"),
+        Token::DayName => out.write_str(name_of_day),
         Token::IsoWeekday => write!(out, "{}", weekday + 1),
-        Token::OrdinalSuffix => write!(out, "{}", ordinal_suffix(u32::try_from(local.day()).unwrap_or(0))),
+        Token::OrdinalSuffix => out.write_str(ordinal_suffix(u32::try_from(local.day()).unwrap_or(0))),
         Token::Weekday => write!(out, "{}", day.weekday().to_sunday_zero_offset()),
         Token::DayOfYear => write!(out, "{}", day.day_of_year() - 1),
         Token::IsoWeek => write!(out, "{:02}", day.iso_week_date().week()),
-        Token::MonthName => write!(out, "{name_of_month}"),
+        Token::MonthName => out.write_str(name_of_month),
         Token::Month2 => write!(out, "{:02}", local.month()),
-        Token::MonthShort => write!(out, "{}", &name_of_month[..3]),
+        Token::MonthShort => out.write_str(&name_of_month[..3]),
         Token::Month => write!(out, "{}", local.month()),
         Token::DaysInMonth => write!(out, "{}", day.days_in_month()),
         Token::LeapYear => write!(out, "{}", u8::from(day.in_leap_year())),
@@ -61,9 +112,10 @@ fn write_token(out: &mut String, token: Token, date: &PhpDateTime) {
             _ => write!(out, "{year:04}"),
         },
         Token::Year4 => write!(out, "{}{:04}", if year < 0 { "-" } else { "" }, year.unsigned_abs()),
-        Token::Year2 => write!(out, "{:02}", year.unsigned_abs() % 100),
-        Token::MeridiemLower => write!(out, "{}", if hour < 12 { "am" } else { "pm" }),
-        Token::MeridiemUpper => write!(out, "{}", if hour < 12 { "AM" } else { "PM" }),
+        // As C's `%02d` of `year % 100`: the sign stays, and counts in the width.
+        Token::Year2 => write!(out, "{:02}", year % 100),
+        Token::MeridiemLower => out.write_str(if hour < 12 { "am" } else { "pm" }),
+        Token::MeridiemUpper => out.write_str(if hour < 12 { "AM" } else { "PM" }),
         Token::Swatch => write!(out, "{:03}", (date.timestamp().rem_euclid(86_400) + 3600) * 10 / 864 % 1000),
         Token::Hour12 => write!(out, "{hour12}"),
         Token::Hour24 => write!(out, "{hour}"),
@@ -74,55 +126,48 @@ fn write_token(out: &mut String, token: Token, date: &PhpDateTime) {
         Token::Micro => write!(out, "{micros:06}"),
         Token::Milli => write!(out, "{:03}", micros / 1000),
         Token::ZoneName => match date.zone() {
-            Zone::Utc => write!(out, "UTC"),
-            Zone::Offset(offset) => write!(out, "{}", colon_offset(*offset, false)),
-            Zone::Abbreviation { name, .. } => write!(out, "{name}"),
-            Zone::Named(tz) => write!(out, "{}", tz.iana_name().unwrap_or("UTC")),
+            Zone::Utc => out.write_str("UTC"),
+            Zone::Offset(offset) => write_offset(out, *offset, ":"),
+            Zone::Abbreviation { name, .. } => out.write_str(name),
+            Zone::Named(tz) => match tz.iana_name() {
+                Some(name) => out.write_str(name),
+                None => write_offset(out, offset, ":"),
+            },
         },
         Token::Dst => write!(out, "{}", u8::from(date.is_dst())),
-        Token::OffsetCompact => write!(out, "{}", compact_offset(offset)),
-        Token::OffsetColon => write!(out, "{}", colon_offset(offset, false)),
+        Token::OffsetCompact => write_offset(out, offset, ""),
+        Token::OffsetColon => write_offset(out, offset, ":"),
         Token::OffsetColonZ => {
             let utc = offset == 0
                 && (matches!(date.zone(), Zone::Utc | Zone::Offset(_)) || matches!(date.abbreviation(), "UTC" | "Z"));
-            write!(out, "{}", colon_offset(offset, utc))
+            if utc { out.write_char('Z') } else { write_offset(out, offset, ":") }
         }
-        Token::ZoneAbbreviation => write!(out, "{}", date.abbreviation()),
+        Token::ZoneAbbreviation => out.write_str(date.abbreviation()),
         Token::OffsetSeconds => write!(out, "{offset}"),
-        Token::Iso8601 => write!(
-            out,
-            "{}{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{}",
-            if year < 0 { "-" } else { "" },
-            year.unsigned_abs(),
-            local.month(),
-            local.day(),
-            hour,
-            local.minute(),
-            local.second(),
-            colon_offset(offset, false)
-        ),
-        Token::Rfc2822 => write!(
-            out,
-            "{}, {:02} {} {}{:04} {:02}:{:02}:{:02} {}",
-            &name_of_day[..3],
-            local.day(),
-            &name_of_month[..3],
-            if year < 0 { "-" } else { "" },
-            year.unsigned_abs(),
-            hour,
-            local.minute(),
-            local.second(),
-            compact_offset(offset)
-        ),
+        // PHP pads the year of `c` and `r` counting the sign, unlike `Y`: `-005`.
+        Token::Iso8601 => {
+            write!(
+                out,
+                "{year:04}-{:02}-{:02}T{hour:02}:{:02}:{:02}",
+                local.month(),
+                local.day(),
+                local.minute(),
+                local.second()
+            )?;
+            write_offset(out, offset, ":")
+        }
+        Token::Rfc2822 => {
+            write!(
+                out,
+                "{}, {:02} {} {year:04} {hour:02}:{:02}:{:02} ",
+                &name_of_day[..3],
+                local.day(),
+                &name_of_month[..3],
+                local.minute(),
+                local.second()
+            )?;
+            write_offset(out, offset, "")
+        }
         Token::Timestamp => write!(out, "{}", date.timestamp()),
-    };
-}
-
-/// `+02:00`, or `Z` for UTC when `z`.
-fn colon_offset(offset: i32, z: bool) -> String {
-    if z && offset == 0 {
-        return "Z".into();
     }
-    let sign = if offset < 0 { '-' } else { '+' };
-    format!("{sign}{:02}:{:02}", offset.abs() / 3600, offset.abs() % 3600 / 60)
 }

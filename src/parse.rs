@@ -4,11 +4,12 @@ use crate::{
     PhpDatePattern, PhpDateTime, Zone,
     names::{day, month},
     pattern::Token,
+    zone::EPOCH,
 };
 use jiff::{
-    Span, Timestamp,
+    SignedDuration, Span, Timestamp,
     civil::{Date, DateTime, Time},
-    tz::TimeZone,
+    tz::Disambiguation,
 };
 use std::fmt;
 
@@ -41,11 +42,15 @@ struct Fields {
     micro: Option<u32>,
     weekday: Option<u32>,
     zone: Option<Zone>,
+    /// The value named `zone` by identifier (`Europe/Madrid`, `UTC`), not by offset or abbreviation.
+    identifier: bool,
 }
 
 impl Fields {
-    /// `!`: the Unix epoch, and no zone.
+    /// `!`: the Unix epoch. As in PHP, a day name read before stays, and so does an offset or an abbreviation;
+    /// an identifier is dropped.
     fn reset(&mut self) {
+        let zone = self.zone.take().filter(|_| !self.identifier);
         *self = Self {
             year: Some(1970),
             month: Some(1),
@@ -54,7 +59,9 @@ impl Fields {
             minute: Some(0),
             second: Some(0),
             micro: Some(0),
-            ..Self::default()
+            weekday: self.weekday,
+            zone,
+            identifier: false,
         };
     }
 
@@ -73,19 +80,46 @@ impl Fields {
 impl PhpDatePattern {
     /// Parse like `DateTime::createFromFormat($pattern, $value, $zone)`, with `now` as the current time: the fields
     /// the value leaves out come from `now`, in the zone the value names or, when it names none, the zone of `now`.
-    /// As in PHP, a value that sets an hour, minute or second takes zero for the time fields it leaves out, and `!`
-    /// and `|` in the pattern reset fields to the Unix epoch.
+    /// As in PHP, a value that sets an hour, minute or second takes zero for the time fields it leaves out, a value
+    /// that sets any date or time field takes zero microseconds, and `!` and `|` in the pattern reset fields to the
+    /// Unix epoch.
     ///
     /// It is stricter than PHP where PHP only warns: a date that does not exist (`31/02/2026`), an hour above 23 or a
     /// text that does not fit is an error, as if you had checked `DateTime::getLastErrors()`. Numbers must start where
-    /// the token is (PHP skips junk before them), and the day names `D` and `l` move the date forward to that
-    /// weekday, as PHP does. `+` is an error when data follows, because PHP warns about it.
+    /// the token is, and the day names `D` and `l` move the date forward to that weekday, as PHP does. Data after the
+    /// last token is an error even with `+`, because PHP warns about it.
+    ///
+    /// A wall-clock time that a named zone repeats is the first one. When the value names no zone, PHP takes the second
+    /// if the clocks go back to UTC+0 or ahead of it (`Europe/London`, `Europe/Madrid`); see
+    /// [`parse_at_with`](Self::parse_at_with).
+    ///
+    /// ```
+    /// use php_dates::{PhpDatePattern, PhpDateTime};
+    ///
+    /// let now = PhpDateTime::from(jiff::civil::date(2026, 3, 15).at(10, 20, 30, 0));
+    /// let parsed = PhpDatePattern::compile("d/m H:i")?.parse_at("10/02 13:05", &now)?;
+    /// assert_eq!(parsed.datetime().to_string(), "2026-02-10T13:05:00");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     ///
     /// # Errors
     /// [`ParseError`] when the value does not match the pattern, when the pattern has a token `createFromFormat()` does
     /// not read (`N w W o t L B I Z c r`), or when the result is not a real date and time.
     pub fn parse_at(&self, value: &str, now: &PhpDateTime) -> Result<PhpDateTime, ParseError> {
-        self.parse_from(value, now, false)
+        self.parse_at_with(value, now, Disambiguation::Compatible)
+    }
+
+    /// [`parse_at`](Self::parse_at), choosing what happens with a wall-clock time that a named zone skips or repeats.
+    ///
+    /// # Errors
+    /// Those of [`parse_at`](Self::parse_at), and [`Disambiguation::Reject`] for a skipped or repeated time.
+    pub fn parse_at_with(
+        &self,
+        value: &str,
+        now: &PhpDateTime,
+        disambiguation: Disambiguation,
+    ) -> Result<PhpDateTime, ParseError> {
+        self.parse_from(value, now, false, disambiguation)
     }
 
     /// [`parse_at`](Self::parse_at) with the system clock as the current time, in `zone`.
@@ -101,24 +135,59 @@ impl PhpDatePattern {
     /// Parse the way a date filter needs: like `createFromFormat('!' . $pattern, $value)`, plus a check that the value
     /// reads back identically, so `2/2026` is not `m/Y` and `10/02/26 ` is not `d/m/y`. The fields the pattern leaves
     /// out are the Unix epoch's, in UTC. `None` for anything that does not parse.
+    ///
+    /// Three things to know:
+    ///
+    /// - A 12-hour pattern (`h` or `g`) without `a` or `A` is always `None`: `01:30` does not say which half of the day.
+    /// - The result is the wall-clock time. A zone read by the pattern (`e T O P p`) is checked and then dropped; use
+    ///   [`parse_at`](Self::parse_at) to keep it.
+    /// - As in PHP, `y` reads `00`-`69` as 2000-2069 and `70`-`99` as 1970-1999, so a year outside 1970-2069 formatted
+    ///   with `y` reads back as a different one.
+    ///
+    /// ```
+    /// use php_dates::PhpDatePattern;
+    ///
+    /// let pattern = PhpDatePattern::compile("d/m/Y")?;
+    /// assert_eq!(pattern.parse("10/02/2026"), Some(jiff::civil::date(2026, 2, 10).at(0, 0, 0, 0)));
+    /// assert_eq!(pattern.parse("10/2/2026"), None);
+    /// # Ok::<(), php_dates::Error>(())
+    /// ```
     #[must_use]
     pub fn parse(&self, value: &str) -> Option<DateTime> {
         let has = |wanted: &[Token]| self.tokens.iter().any(|token| wanted.contains(token));
         if has(&[Token::Hour12, Token::Hour12Padded]) && !has(&[Token::MeridiemLower, Token::MeridiemUpper]) {
             return None;
         }
-        let epoch = PhpDateTime::from(DateTime::from_parts(Date::new(1970, 1, 1).ok()?, Time::midnight()));
-        let parsed = self.parse_from(value, &epoch, true).ok()?;
-        (self.format(&parsed) == value).then(|| *parsed.datetime())
+        let epoch = PhpDateTime::from(EPOCH);
+        let parsed = self.parse_from(value, &epoch, true, Disambiguation::Compatible).ok()?;
+        let mut left = Matching(value);
+        self.format_into(&mut left, &parsed).ok()?;
+        left.0.is_empty().then(|| *parsed.datetime())
     }
 
-    fn parse_from(&self, value: &str, now: &PhpDateTime, reset: bool) -> Result<PhpDateTime, ParseError> {
+    fn parse_from(
+        &self,
+        value: &str,
+        now: &PhpDateTime,
+        reset: bool,
+        disambiguation: Disambiguation,
+    ) -> Result<PhpDateTime, ParseError> {
         let mut state = Reader { value, position: 0, fields: Fields::default() };
         if reset {
             state.fields.reset();
         }
         state.read(&self.tokens)?;
-        state.finish(now)
+        state.finish(now, disambiguation)
+    }
+}
+
+/// Compares what is written with the text left to match, so reading back needs no second `String`.
+struct Matching<'a>(&'a str);
+
+impl fmt::Write for Matching<'_> {
+    fn write_str(&mut self, written: &str) -> fmt::Result {
+        self.0 = self.0.strip_prefix(written).ok_or(fmt::Error)?;
+        Ok(())
     }
 }
 
@@ -145,10 +214,9 @@ impl Reader<'_> {
         if length < min.max(1) {
             return self.error(what);
         }
-        let number = self.rest()[..length].parse().map_err(|_| ParseError {
-            position: self.position,
-            message: what.to_owned(),
-        })?;
+        let number = self.rest()[..length]
+            .parse()
+            .map_err(|_| ParseError { position: self.position, message: what.to_owned() })?;
         self.position += length;
         Ok((number, length))
     }
@@ -174,7 +242,7 @@ impl Reader<'_> {
                 match token {
                     Token::Literal('!') => self.fields.reset(),
                     Token::Literal('|') => self.fields.reset_unset(),
-                    Token::Literal(' ' | '*' | '+') => {}
+                    Token::Literal('+') => {}
                     _ => return self.error("Not enough data available to satisfy format"),
                 }
                 continue;
@@ -192,7 +260,8 @@ impl Reader<'_> {
         match token {
             Token::Escaped(c) => self.literal(c)?,
             Token::Literal(' ') => {
-                let skipped = self.rest().len() - self.rest().trim_start_matches([' ', '\t', '\u{a0}', '\u{202f}']).len();
+                let skipped =
+                    self.rest().len() - self.rest().trim_start_matches([' ', '\t', '\u{a0}', '\u{202f}']).len();
                 self.position += skipped;
             }
             Token::Literal('#') => match self.rest().chars().next().filter(|c| SEPARATORS.contains(*c)) {
@@ -204,18 +273,22 @@ impl Reader<'_> {
                 None => return self.error("Unexpected end of data"),
             },
             Token::Literal('*') => {
-                let length = self
-                    .rest()
-                    .find(|c: char| c.is_ascii_digit() || c == ' ' || SEPARATORS.contains(c))
-                    .unwrap_or(self.rest().len());
-                self.position += length;
+                // At least one character, then up to a digit or one of ` \t.,:;/-`: parentheses do not stop it.
+                let mut rest = self.rest().chars();
+                let first = rest.next().map_or(0, char::len_utf8);
+                let rest = rest.as_str();
+                let more = rest.find(|c: char| c.is_ascii_digit() || " \t.,:;/-".contains(c)).unwrap_or(rest.len());
+                self.position += first + more;
             }
             Token::Literal('!') => self.fields.reset(),
             Token::Literal('|') => self.fields.reset_unset(),
-            Token::Literal('+') => return self.error("Trailing data"),
+            // `+` allows trailing data with a warning, which is an error here anyway.
+            Token::Literal('+') => {}
             Token::Literal(c) => self.literal(c)?,
 
-            Token::Day2 | Token::Day => self.fields.day = Some(self.small(1, 2, "A two digit day could not be found")?),
+            Token::Day2 | Token::Day => {
+                self.fields.day = Some(self.small(1, 2, "A two digit day could not be found")?)
+            }
             Token::DayShort | Token::DayName => match day(self.rest()) {
                 Some((weekday, length)) => {
                     self.fields.weekday = Some(weekday);
@@ -293,15 +366,11 @@ impl Reader<'_> {
                 self.fields.micro =
                     u32::try_from(number * 10_u64.pow(u32::try_from(3 - length).unwrap_or(0)) * 1000).ok();
             }
-            Token::ZoneName | Token::ZoneAbbreviation | Token::OffsetCompact | Token::OffsetColon | Token::OffsetColonZ => {
-                match Zone::scan(self.rest()) {
-                    Some((zone, length)) => {
-                        self.fields.zone = Some(zone);
-                        self.position += length;
-                    }
-                    None => return self.error("The timezone could not be found in the database"),
-                }
-            }
+            Token::ZoneName
+            | Token::ZoneAbbreviation
+            | Token::OffsetCompact
+            | Token::OffsetColon
+            | Token::OffsetColonZ => self.zone()?,
             Token::Timestamp => self.timestamp()?,
             Token::IsoWeekday
             | Token::Weekday
@@ -332,19 +401,13 @@ impl Reader<'_> {
             Some(b'p') => true,
             _ => return self.error("A meridian could not be found"),
         };
-        let mut length = 1;
-        // `p.m.` has a dot after each letter; `pm.` is `pm` followed by a pattern character.
-        let dotted = rest.get(length) == Some(&b'.');
-        if dotted {
-            length += 1;
-        }
-        if rest.get(length).map(u8::to_ascii_lowercase) != Some(b'm') {
-            return self.error("A meridian could not be found");
-        }
-        length += 1;
-        if dotted && rest.get(length) == Some(&b'.') {
-            length += 1;
-        }
+        let m = |index: usize| matches!(rest.get(index), Some(b'm' | b'M'));
+        // `pm` or `p.m.`, with both dots; `pm.` is `pm` followed by a pattern character.
+        let length = match rest.get(1) {
+            Some(b'.') if m(2) && rest.get(3) == Some(&b'.') => 4,
+            _ if m(1) => 2,
+            _ => return self.error("A meridian could not be found"),
+        };
         self.position += length;
         self.fields.hour = Some(match (pm, hour) {
             (false, 12) => 0,
@@ -354,16 +417,36 @@ impl Reader<'_> {
         Ok(())
     }
 
+    /// A zone, which PHP lets be preceded by spaces and parentheses: `(CET)`.
+    fn zone(&mut self) -> Result<(), ParseError> {
+        let rest = self.rest();
+        let text = rest.trim_start_matches([' ', '\t', '(']);
+        let skipped = rest.len() - text.len();
+        let mut open = rest[..skipped].matches('(').count();
+        let Some((zone, length)) = Zone::scan(text) else {
+            return self.error("The timezone could not be found in the database");
+        };
+        self.fields.identifier = matches!(zone, Zone::Named(_)) || &text[..length] == "UTC";
+        self.fields.zone = Some(zone);
+        self.position += skipped + length;
+        while open > 0 && self.rest().starts_with(')') {
+            self.position += 1;
+            open -= 1;
+        }
+        Ok(())
+    }
+
     /// `U`: seconds since the Unix epoch, in the zone `+00:00`.
     fn timestamp(&mut self) -> Result<(), ParseError> {
         let negative = self.rest().starts_with('-');
-        self.position += usize::from(negative);
+        self.position += usize::from(negative || self.rest().starts_with('+'));
         let (seconds, _) = self.digits(1, 19, "A unix timestamp could not be found")?;
         let seconds = i64::try_from(seconds).or_else(|_| self.error("A unix timestamp could not be found"))?;
-        let Ok(instant) = Timestamp::from_second(if negative { -seconds } else { seconds }) else {
+        // Civil arithmetic: it reaches the end of the year 9999, further than jiff's `Timestamp`.
+        let since = SignedDuration::from_secs(if negative { -seconds } else { seconds });
+        let Ok(date) = EPOCH.checked_add(since) else {
             return self.error("A unix timestamp could not be found");
         };
-        let date = TimeZone::UTC.to_datetime(instant);
         let fields = &mut self.fields;
         fields.year = Some(i32::from(date.year()));
         fields.month = u32::try_from(date.month()).ok();
@@ -372,11 +455,12 @@ impl Reader<'_> {
         fields.minute = u32::try_from(date.minute()).ok();
         fields.second = u32::try_from(date.second()).ok();
         fields.zone = Some(Zone::Offset(0));
+        fields.identifier = false;
         Ok(())
     }
 
     /// Fill what the value left out from `now` and check that the result exists.
-    fn finish(self, now: &PhpDateTime) -> Result<PhpDateTime, ParseError> {
+    fn finish(self, now: &PhpDateTime, disambiguation: Disambiguation) -> Result<PhpDateTime, ParseError> {
         let Self { value, mut fields, .. } = self;
         let fail = |message: &str| ParseError { position: value.len(), message: message.to_owned() };
 
@@ -384,6 +468,12 @@ impl Reader<'_> {
             fields.hour.get_or_insert(0);
             fields.minute.get_or_insert(0);
             fields.second.get_or_insert(0);
+            fields.micro.get_or_insert(0);
+        }
+        // A value that sets any date or time field has no microseconds unless it says so; one that only names a day
+        // or a zone keeps those of `now`.
+        // The hour is filled above when only a minute or a second was read.
+        if fields.year.is_some() || fields.month.is_some() || fields.day.is_some() || fields.hour.is_some() {
             fields.micro.get_or_insert(0);
         }
         let zone = fields.zone.take().unwrap_or_else(|| now.zone().clone());
@@ -410,12 +500,15 @@ impl Reader<'_> {
             date = date.checked_add(Span::new().days(i64::from(ahead))).map_err(|_| invalid_date())?;
         }
 
-        let part = |value: Option<u32>, fallback: i32| i32::try_from(value.unwrap_or_else(|| u32::try_from(fallback).unwrap_or(0)));
+        let part = |value: Option<u32>, fallback: i32| {
+            i32::try_from(value.unwrap_or_else(|| u32::try_from(fallback).unwrap_or(0)))
+        };
         let invalid_time = || fail("The parsed time was invalid");
         let hour = part(fields.hour, i32::from(today.hour())).map_err(|_| invalid_time())?;
         let minute = part(fields.minute, i32::from(today.minute())).map_err(|_| invalid_time())?;
         let second = part(fields.second, i32::from(today.second())).map_err(|_| invalid_time())?;
-        let micro = fields.micro.map_or_else(|| today.subsec_nanosecond() / 1000, |micro| i32::try_from(micro).unwrap_or(0));
+        let micro =
+            fields.micro.map_or_else(|| today.subsec_nanosecond() / 1000, |micro| i32::try_from(micro).unwrap_or(0));
         let time = Time::new(
             i8::try_from(hour).map_err(|_| invalid_time())?,
             i8::try_from(minute).map_err(|_| invalid_time())?,
@@ -423,7 +516,8 @@ impl Reader<'_> {
             micro * 1000,
         )
         .map_err(|_| invalid_time())?;
-        PhpDateTime::new(DateTime::from_parts(date, time), zone).map_err(|error| fail(&error.to_string()))
+        PhpDateTime::new_with(DateTime::from_parts(date, time), zone, disambiguation)
+            .map_err(|error| fail(&error.to_string()))
     }
 }
 

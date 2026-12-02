@@ -23,18 +23,22 @@ pub(crate) fn word(text: &str) -> &str {
     &text[..length]
 }
 
-/// A month by full name, three-letter abbreviation or `sept`, in any letter case: `(1..=12, length)`.
+/// Months as PHP also reads them: Roman numerals.
+const ROMAN: [&str; 12] = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "xi", "xii"];
+
+/// A month by full name, three-letter abbreviation, `sept` or Roman numeral, in any letter case: `(1..=12, length)`.
 pub(crate) fn month(text: &str) -> Option<(u32, usize)> {
     let word = word(text);
     let lower = word.to_ascii_lowercase();
-    let found = MONTHS.iter().position(|name| {
+    let named = MONTHS.iter().position(|name| {
         let name = name.to_ascii_lowercase();
         lower == name || lower == name[..3] || (lower == "sept" && name == "september")
-    })?;
+    });
+    let found = named.or_else(|| ROMAN.iter().position(|numeral| lower == *numeral))?;
     Some((u32::try_from(found).ok()? + 1, word.len()))
 }
 
-/// A day by full name or abbreviation, in any letter case: `(0 = Monday ..= 6 = Sunday, length)`.
+/// A day by full name, its plural or three-letter abbreviation, in any letter case: `(0 = Monday ..= 6 = Sunday, length)`.
 ///
 /// PHP reads the word up to the next space or separator, whatever the characters, so `Tue*` is not a day.
 pub(crate) fn day(text: &str) -> Option<(u32, usize)> {
@@ -43,10 +47,7 @@ pub(crate) fn day(text: &str) -> Option<(u32, usize)> {
     let lower = word.to_ascii_lowercase();
     let found = DAYS.iter().position(|name| {
         let name = name.to_ascii_lowercase();
-        lower == name
-            || lower == name[..3]
-            || (lower == "tues" && name == "tuesday")
-            || (matches!(lower.as_str(), "thur" | "thurs") && name == "thursday")
+        lower == name || lower == name[..3] || lower.strip_suffix('s') == Some(&name)
     })?;
     Some((u32::try_from(found).ok()?, word.len()))
 }

@@ -26,7 +26,9 @@ pub enum Purpose {
 }
 
 impl Kind {
-    const fn default_pattern(self) -> &'static str {
+    /// The pattern of this kind when none is configured: `d/m/Y`, `d/m/Y h:i a` or `m/Y`.
+    #[must_use]
+    pub const fn default_pattern(self) -> &'static str {
         match self {
             Self::Date => "d/m/Y",
             Self::DateTime => "d/m/Y h:i a",
@@ -34,8 +36,10 @@ impl Kind {
         }
     }
 
-    /// The pattern of this kind for values when none is configured: two-digit years, as older code wrote them.
-    const fn cast_fallback(self) -> &'static str {
+    /// The pattern of this kind for values when none is configured: two-digit years, as older code wrote them. Pass it
+    /// as the `fallback` of [`format()`] for [`Purpose::Value`], as [`frontend_config`] does.
+    #[must_use]
+    pub const fn cast_fallback(self) -> &'static str {
         match self {
             Self::Date => "d/m/y",
             Self::DateTime => "d/m/y h:i A",
@@ -56,7 +60,7 @@ fn pick(patterns: &DatePatterns, kind: Kind) -> Option<&String> {
 /// legacy `app.date_format_solo` / `app.date_format`, then `fallback` or the built-in default.
 ///
 /// # Errors
-/// Returns [`Error::InvalidArgument`] for an empty pattern.
+/// Returns [`Error::InvalidFormat`] for an empty pattern.
 pub fn format(config: &DateConfig, kind: Kind, purpose: Purpose, fallback: Option<&str>) -> Result<String> {
     let specific = match purpose {
         Purpose::Display => None,
@@ -82,13 +86,12 @@ pub fn format(config: &DateConfig, kind: Kind, purpose: Purpose, fallback: Optio
 /// The patterns of every kind and purpose in Day.js tokens, as JSON for a frontend.
 ///
 /// # Errors
-/// Returns [`Error::InvalidArgument`] for a pattern Day.js cannot express.
+/// Returns [`Error::InvalidFormat`] for a pattern Day.js cannot express.
 pub fn frontend_config(config: &DateConfig) -> Result<Value> {
     let mut result = json!({ "value": {}, "filter": {} });
     for (key, kind) in [("date", Kind::Date), ("dateTime", Kind::DateTime), ("month", Kind::Month)] {
         result[key] = to_dayjs(&format(config, kind, Purpose::Display, None)?)?.into();
-        result["value"][key] =
-            to_dayjs(&format(config, kind, Purpose::Value, Some(kind.cast_fallback()))?)?.into();
+        result["value"][key] = to_dayjs(&format(config, kind, Purpose::Value, Some(kind.cast_fallback()))?)?.into();
         result["filter"][key] = to_dayjs(&format(config, kind, Purpose::Filter, None)?)?.into();
     }
     Ok(result)
@@ -97,54 +100,95 @@ pub fn frontend_config(config: &DateConfig) -> Result<Value> {
 /// Translate a PHP pattern to Day.js tokens: `Y y m n d j H G h g i s a A D l M F w v O P U`, escaped literals and
 /// any non-letter. `U` needs Day.js's `advancedFormat` plugin.
 ///
+/// Day.js has no way to separate two tokens other than a character that prints, so two tokens that would run into a
+/// different one are rejected: `nm` would be `MMM`, the short month name. Put a character between them.
+///
+/// ```
+/// use php_dates::formats::to_dayjs;
+///
+/// assert_eq!(to_dayjs("d/m/Y H:i")?, "DD/MM/YYYY HH:mm");
+/// assert_eq!(to_dayjs("Ymd")?, "YYYYMMDD");
+/// assert!(to_dayjs("nm").is_err());
+/// # Ok::<(), php_dates::Error>(())
+/// ```
+///
 /// # Errors
-/// Rejects tokens Day.js cannot express instead of generating an incompatible format.
+/// [`Error::InvalidFormat`] for an empty pattern, a token Day.js cannot express, or two tokens that would be read as
+/// another one.
 pub fn to_dayjs(pattern: &str) -> Result<String> {
     require(pattern)?;
-    let mut result = String::new();
+    let mut result = String::with_capacity(pattern.len() * 2);
     let mut chars = pattern.chars();
+    // The Day.js token written last, while nothing has been written after it.
+    let mut previous: Option<&str> = None;
     while let Some(character) = chars.next() {
-        match character {
+        let token = match character {
             '\\' => match chars.next() {
                 Some(escaped) if escaped != '[' && escaped != ']' => {
                     result.push('[');
                     result.push(escaped);
                     result.push(']');
+                    previous = None;
+                    continue;
                 }
                 _ => return Err(Error::argument("Date format contains an unsupported escaped literal.")),
             },
-            'Y' => result.push_str("YYYY"),
-            'y' => result.push_str("YY"),
-            'm' => result.push_str("MM"),
-            'n' => result.push('M'),
-            'd' => result.push_str("DD"),
-            'j' => result.push('D'),
-            'H' => result.push_str("HH"),
-            'G' => result.push('H'),
-            'h' => result.push_str("hh"),
-            'g' => result.push('h'),
-            'i' => result.push_str("mm"),
-            's' => result.push_str("ss"),
-            'a' => result.push('a'),
-            'A' => result.push('A'),
-            'D' => result.push_str("ddd"),
-            'l' => result.push_str("dddd"),
-            'M' => result.push_str("MMM"),
-            'F' => result.push_str("MMMM"),
-            'w' => result.push('d'),
-            'v' => result.push_str("SSS"),
-            'O' => result.push_str("ZZ"),
-            'P' => result.push('Z'),
-            'U' => result.push('X'),
+            'Y' => "YYYY",
+            'y' => "YY",
+            'm' => "MM",
+            'n' => "M",
+            'd' => "DD",
+            'j' => "D",
+            'H' => "HH",
+            'G' => "H",
+            'h' => "hh",
+            'g' => "h",
+            'i' => "mm",
+            's' => "ss",
+            'a' => "a",
+            'A' => "A",
+            'D' => "ddd",
+            'l' => "dddd",
+            'M' => "MMM",
+            'F' => "MMMM",
+            'w' => "d",
+            'v' => "SSS",
+            'O' => "ZZ",
+            'P' => "Z",
+            'U' => "X",
             other if other.is_ascii_alphabetic() || other == '[' || other == ']' => {
                 return Err(Error::argument(format!(
                     "PHP date token \"{other}\" cannot be exported to Day.js. Use numeric date/time tokens or escaped literals."
                 )));
             }
-            other => result.push(other),
+            other => {
+                result.push(other);
+                previous = None;
+                continue;
+            }
+        };
+        if let Some(before) = previous.filter(|before| runs_into(before, token)) {
+            return Err(Error::argument(format!(
+                "Day.js would read \"{before}{token}\" as other tokens. Put a character between them."
+            )));
         }
+        result.push_str(token);
+        previous = Some(token);
     }
     Ok(result)
+}
+
+/// Whether Day.js, which takes the longest token it can from a run of one letter, would take part of `next` as part of
+/// `before`. A run is read as written only when every token but the last is as long as that letter's longest.
+fn runs_into(before: &str, next: &str) -> bool {
+    let Some(letter) = before.bytes().next() else { return false };
+    let longest = match letter {
+        b'Y' | b'M' | b'd' => 4,
+        b'S' => 3,
+        b'D' | b'H' | b'h' | b'm' | b's' | b'Z' => 2,
+        _ => 1,
+    };
+    next.bytes().next() == Some(letter) && before.len() < longest
 }
 
 fn require(pattern: &str) -> Result<String> {

@@ -93,7 +93,9 @@ fn parse_fills_what_the_value_leaves_out_from_now() {
             .parse_at(value, &now)
             .map(|date| PhpDatePattern::compile("Y-m-d H:i:s.u").unwrap().format(date))
     };
-    assert_eq!(shown("d/m", "05/06").unwrap(), "2026-06-05 10:20:30.123456");
+    // PHP copies the time of `now` but not its microseconds when the value sets a date field.
+    assert_eq!(shown("d/m", "05/06").unwrap(), "2026-06-05 10:20:30.000000");
+    assert_eq!(shown("D", "Sun").unwrap(), "2026-03-15 10:20:30.123456", "a day name sets no field");
     assert_eq!(shown("H:i", "07:05").unwrap(), "2026-03-15 07:05:00.000000", "a time zeroes the rest of the time");
     assert_eq!(shown("!d/m/Y", "05/06/2024").unwrap(), "2024-06-05 00:00:00.000000");
     assert_eq!(shown("d/m/Y|", "05/06/2024").unwrap(), "2024-06-05 00:00:00.000000");

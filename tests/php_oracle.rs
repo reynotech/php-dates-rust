@@ -204,8 +204,16 @@ fn the_strict_parse_matches_php() {
 #[test]
 fn zones_match_new_date_time_zone() {
     let edges = edges();
+    // `tests/differential.sh` asks the PHP of the machine, and for these names PHP does not agree with itself: 8.5.13
+    // keeps the seconds of an offset where 8.5.0 drops them, and a build that reads the system's zoneinfo takes
+    // `posixrules` and `localtime`. The committed fixture (PHP 8.5.0) still checks them.
+    let fresh = std::env::var_os("PHP_ORACLE_EDGES").is_some();
+    let varies_between_builds = ["+053015", "+05:30:15", "posixrules", "localtime"];
     let mut failures = vec![];
     for case in &edges.zones {
+        if fresh && varies_between_builds.iter().any(|name| case.text.eq_ignore_ascii_case(name)) {
+            continue;
+        }
         let actual = Zone::parse(&case.text).map(|zone| {
             let date = PhpDateTime::new(naive("2026-07-01 00:00:00"), zone).unwrap();
             let offset = (!matches!(date.zone(), Zone::Named(_) | Zone::Utc)).then(|| date.offset_seconds());

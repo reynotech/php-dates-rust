@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
 
 The API is a superset of 0.2.0. Several answers change to match PHP; check them before upgrading.
 

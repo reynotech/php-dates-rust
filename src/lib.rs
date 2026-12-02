@@ -1,16 +1,21 @@
-//! PHP date patterns and the shared PHP/Day.js date format contract of
-//! [`reynotech/laravel-query-builder-custom`](https://github.com/reynotech/laravel-query-builder-custom).
+//! PHP date patterns for Rust.
 //!
-//! The crate has no framework or database dependency: it formats and parses with
-//! [`PhpDatePattern`], resolves which pattern applies with [`formats::format`] and exports the contract to a
-//! Day.js frontend with [`formats::frontend_config`].
+//! [`PhpDatePattern`] formats like `DateTime::format()` and parses like `DateTime::createFromFormat()`, in English,
+//! with [`PhpDateTime`] and [`Zone`] for time zones. [`formats`] resolves which pattern applies from a
+//! [`DateConfig`] and exports patterns to Day.js.
 
 mod config;
 mod error;
+mod format;
 pub mod formats;
-mod php_date;
+mod names;
+mod parse;
+mod pattern;
+mod zone;
 
 pub use config::{DateConfig, DatePatterns};
 pub use error::{Error, Result};
 pub use formats::{Kind, Purpose};
-pub use php_date::PhpDatePattern;
+pub use parse::ParseError;
+pub use pattern::PhpDatePattern;
+pub use zone::{PhpDateTime, Zone};

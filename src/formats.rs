@@ -19,7 +19,7 @@ pub enum Kind {
 pub enum Purpose {
     /// Frontend display (top-level setting).
     Display,
-    /// Cast form values (`dates.value.*`).
+    /// Values read and written by forms and APIs (`value.*`).
     Value,
     /// Filter payloads (`dates.filter.*`).
     Filter,
@@ -34,7 +34,7 @@ impl Kind {
         }
     }
 
-    /// The pattern a cast of this kind used before the shared settings existed.
+    /// The pattern of this kind for values when none is configured: two-digit years, as older code wrote them.
     const fn cast_fallback(self) -> &'static str {
         match self {
             Self::Date => "d/m/y",
@@ -79,7 +79,7 @@ pub fn format(config: &DateConfig, kind: Kind, purpose: Purpose, fallback: Optio
     require(legacy.unwrap_or_else(|| fallback.unwrap_or(kind.default_pattern())))
 }
 
-/// The shared contract for the frontend: pass the JSON to `configureUtilsDates()`.
+/// The patterns of every kind and purpose in Day.js tokens, as JSON for a frontend.
 ///
 /// # Errors
 /// Returns [`Error::InvalidArgument`] for a pattern Day.js cannot express.
@@ -94,7 +94,8 @@ pub fn frontend_config(config: &DateConfig) -> Result<Value> {
     Ok(result)
 }
 
-/// Translate a PHP pattern to Day.js tokens.
+/// Translate a PHP pattern to Day.js tokens: `Y y m n d j H G h g i s a A D l M F w v O P U`, escaped literals and
+/// any non-letter. `U` needs Day.js's `advancedFormat` plugin.
 ///
 /// # Errors
 /// Rejects tokens Day.js cannot express instead of generating an incompatible format.
@@ -126,6 +127,15 @@ pub fn to_dayjs(pattern: &str) -> Result<String> {
             's' => result.push_str("ss"),
             'a' => result.push('a'),
             'A' => result.push('A'),
+            'D' => result.push_str("ddd"),
+            'l' => result.push_str("dddd"),
+            'M' => result.push_str("MMM"),
+            'F' => result.push_str("MMMM"),
+            'w' => result.push('d'),
+            'v' => result.push_str("SSS"),
+            'O' => result.push_str("ZZ"),
+            'P' => result.push('Z'),
+            'U' => result.push('X'),
             other if other.is_ascii_alphabetic() || other == '[' || other == ']' => {
                 return Err(Error::argument(format!(
                     "PHP date token \"{other}\" cannot be exported to Day.js. Use numeric date/time tokens or escaped literals."

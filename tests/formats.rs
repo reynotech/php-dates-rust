@@ -70,10 +70,18 @@ fn the_value_formats_keep_the_casts_historical_fallbacks() {
 }
 
 #[test]
-fn dayjs_export_escapes_literals_and_rejects_unknown_tokens() {
+fn dayjs_export_translates_what_day_js_can_express() {
     assert_eq!(date_formats::to_dayjs(r"d \d\e m").unwrap(), "DD [d][e] MM");
     assert_eq!(date_formats::to_dayjs("j-n-y G:i:s a").unwrap(), "D-M-YY H:mm:ss a");
-    for pattern in ["D, d M Y", "d [m]", "d\\"] {
+    assert_eq!(date_formats::to_dayjs("D, d M Y H:i:s O").unwrap(), "ddd, DD MMM YYYY HH:mm:ss ZZ");
+    assert_eq!(date_formats::to_dayjs("l, F j, Y g:i A P").unwrap(), "dddd, MMMM D, YYYY h:mm A Z");
+    assert_eq!(date_formats::to_dayjs("Y-m-d H:i:s.v").unwrap(), "YYYY-MM-DD HH:mm:ss.SSS");
+}
+
+#[test]
+fn dayjs_export_rejects_tokens_day_js_cannot_express() {
+    // `B` Swatch beats, `t` days in the month, `S` suffix alone, `z` is zero based, and brackets mean something.
+    for pattern in ["B", "t", "S", "z", "L", "d [m]", "d\\"] {
         assert!(date_formats::to_dayjs(pattern).is_err(), "{pattern}");
     }
 }
